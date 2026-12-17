@@ -1,6 +1,6 @@
 # ==============================================================================
-# SOFTWARE VERSION: v8.0
-# RELEASE NOTE: SCRAPING PARALLELO + CACHE JSON + NOTIFICHE NUOVI RISULTATI
+# SOFTWARE VERSION: v8.1
+# RELEASE NOTE: CAMPIONATO DEI TERRITORI (CT SALERNO) + SUPPORTO CAMPIONATI SPECIALI
 # ==============================================================================
 
 import pandas as pd
@@ -18,6 +18,7 @@ import re
 from datetime import datetime, timedelta
 import os
 import urllib.request
+import urllib.error
 import json
 import html as html_lib
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,7 +33,7 @@ logging.basicConfig(
 
 # ================= CONFIGURAZIONE =================
 NOME_VISUALIZZATO = "TODIS PASTENA VOLLEY"
-APP_VERSION = "v8.0 | Stagione 26/27 🔔"
+APP_VERSION = "v8.1 | Stagione 26/27 🔔"
 
 # FILE DI CACHE DEI RISULTATI SCRAPED
 CACHE_FILE = "cache_results.json"
@@ -110,7 +111,27 @@ PLAY_OUT = {}
 CAMPIONATI_FINITI = []
 CAMPIONATI_AVULSI = {}
 
-ALL_CAMPIONATI = {**CAMPIONATI_MASCHILI, **CAMPIONATI_FEMMINILI}
+# ================= CAMPIONATI SPECIALI (SELEZIONI / TORNEI) =================
+CAMPIONATI_SPECIALI = {
+    "Campionato Dei Territori": {
+        "id": "94072",
+        "settore": "femminile",
+        "target_aliases": ["CT SALERNO"],
+        "badge": "🌟",
+        "tab_label": "Territori 🌟",
+        "banner_title": "🌟 CAMPIONATO DEI TERRITORI — CT SALERNO 🌟",
+        "banner_subtitle": "4 Linci U14 del CS Pastena convocate nella Selezione Provinciale!",
+        "banner_style": "background: linear-gradient(135deg, #0277bd 0%, #00acc1 100%);",
+        "notifiche_push": True,
+        "push_label": "🌟 CT Salerno",
+    }
+}
+
+ALL_CAMPIONATI = {
+    **CAMPIONATI_MASCHILI,
+    **CAMPIONATI_FEMMINILI,
+    **{k: v["id"] for k, v in CAMPIONATI_SPECIALI.items()},
+}
 
 # ================= CONFIGURAZIONE GALLERIA MEDIA =================
 GALLERIA_MEDIA = {
@@ -200,12 +221,59 @@ SPONSORS_LIST = [
         "active": True
     },
 ]
-def is_target_team(team_name):
-    if pd.isna(team_name) or not str(team_name).strip(): return False
+def is_target_team(team_name, camp=None):
+    """Verifica se team_name appartiene alla società (o alla selezione di un campionato speciale)."""
+    if pd.isna(team_name) or not str(team_name).strip():
+        return False
     name_clean = str(team_name).upper().strip()
-    for alias in TARGET_TEAM_ALIASES:
-        if alias.upper() in name_clean: return True
-    return False
+    if camp and camp in CAMPIONATI_SPECIALI:
+        aliases = CAMPIONATI_SPECIALI[camp].get("target_aliases", [])
+        return any(alias.upper() in name_clean for alias in aliases)
+    return any(alias.upper() in name_clean for alias in TARGET_TEAM_ALIASES)
+
+def _is_notifiable_match(row):
+    """Verifica se una riga riguarda una squadra monitorata con notifiche attive."""
+    camp = row.get('Campionato', '')
+    if camp in CAMPIONATI_SPECIALI and not CAMPIONATI_SPECIALI[camp].get("notifiche_push", True):
+        return False
+    return is_target_team(row.get('Squadra Casa'), camp) or is_target_team(row.get('Squadra Ospite'), camp)
+
+def _get_camp_tab_label(camp):
+    """Restituisce l'etichetta compatta per la tab bar (e se è un tab speciale)."""
+    if camp in CAMPIONATI_SPECIALI:
+        label = CAMPIONATI_SPECIALI[camp].get("tab_label") or camp.split(" S.")[0]
+        if camp in CAMPIONATI_FINITI and "🏁" not in label:
+            label += " 🏁"
+        return label, True
+    tab_label = camp.split(" S.")[0]
+    if camp in CAMPIONATI_FINITI: tab_label += " 🏁"
+    elif camp in FINALI_REGIONALI: tab_label += " 🌟"
+    elif camp in FASI_FINALI: tab_label += " 🏆"
+    elif camp in PLAY_OUT: tab_label += " 🛡️"
+    return tab_label, False
+
+def _render_camp_banner(camp, origin="femminile"):
+    """Genera l'eventuale banner celebrativo o di stato in cima alla sezione del campionato."""
+    if camp in CAMPIONATI_FINITI:
+        img_url = URL_SUNDAY_MALE if (origin == "maschile" or "Maschile" in camp) else URL_SUNDAY_FEMALE
+        return (
+            f'<div class="season-ended-container"><img src="{img_url}" class="season-ended-img" alt="Stagione Conclusa"></div>'
+            f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #607d8b 0%, #37474f 100%);">🏁 STAGIONE CONCLUSA 🏁</div>'
+        )
+    if camp in CAMPIONATI_SPECIALI:
+        spec = CAMPIONATI_SPECIALI[camp]
+        title = html_lib.escape(spec.get("banner_title", camp))
+        subtitle = html_lib.escape(spec.get("banner_subtitle", ""))
+        style = spec.get("banner_style", "background: linear-gradient(135deg, #0277bd 0%, #00acc1 100%);")
+        sub_html = f'<div class="banner-sub">{subtitle}</div>' if subtitle else ""
+        return f'<div class="fasi-finali-banner" style="{style}">{title}{sub_html}</div>'
+    if camp in FINALI_REGIONALI:
+        return '<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #4a148c 0%, #7b1fa2 100%);">🌟 Fasi Finali Regionali 🌟</div>'
+    if camp in FASI_FINALI:
+        return '<div class="fasi-finali-banner">🏆 Fasi Finali Provinciali 🏆</div>'
+    if camp in PLAY_OUT:
+        return '<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #e65100 0%, #ff9800 100%);">🛡️ PLAY OUT 🛡️</div>'
+    return ""
 
 # ================= CACHE JSON =================
 def _make_cache_key(camp, giornata, casa, ospite):
@@ -240,7 +308,7 @@ def save_cache(df_ris):
 def find_new_results(df_ris, cache):
     """
     Confronta i risultati attuali con la cache precedente.
-    Restituisce le righe della Todis che hanno appena ottenuto un punteggio.
+    Restituisce le righe delle squadre monitorate che hanno appena ottenuto un punteggio.
     """
     new_results = []
     for _, row in df_ris.iterrows():
@@ -249,9 +317,8 @@ def find_new_results(df_ris, cache):
             continue
         cached = cache.get(key)
         was_pending = (cached is None) or (not cached.get('Punteggio'))
-        if was_pending:
-            if is_target_team(row['Squadra Casa']) or is_target_team(row['Squadra Ospite']):
-                new_results.append(row)
+        if was_pending and _is_notifiable_match(row):
+            new_results.append(row)
     if new_results:
         logging.info("🆕 Trovati %d nuovi risultati da notificare.", len(new_results))
     return new_results
@@ -296,6 +363,14 @@ CSS_BASE = """
         box-shadow: 0 4px 6px rgba(0,0,0,0.1);
         letter-spacing: 1px;
         animation: pulse-banner 2s infinite;
+    }
+    .fasi-finali-banner .banner-sub {
+        font-size: 11px;
+        font-weight: 500;
+        text-transform: none;
+        letter-spacing: 0.2px;
+        margin-top: 4px;
+        opacity: 0.95;
     }
     @keyframes pulse-banner { 0% { transform: scale(1); } 50% { transform: scale(1.01); } 100% { transform: scale(1); } }
     
@@ -348,6 +423,8 @@ CSS_BASE = """
     .tab-bar::-webkit-scrollbar { display: none; } 
     .tab-btn { flex: 1; padding: 10px 4px; text-align: center; background: none; border: none; font-size: 10px; font-weight: 700; color: #666; border-bottom: 3px solid transparent; cursor: pointer; min-width: 60px; text-transform: uppercase; letter-spacing: -0.3px; }
     .tab-btn.active { color: #d32f2f; border-bottom: 3px solid #d32f2f; font-weight: bold; }
+    .tab-btn.tab-special { color: #0277bd; }
+    .tab-btn.tab-special.active { color: #0277bd; border-bottom: 3px solid #0277bd; }
     
     /* 5. TABELLE CLASSIFICA */
     .tab-content { display: none; padding: 15px; width: 100%; max-width: 800px; margin: 0 auto; animation: fadeIn 0.3s; }
@@ -704,33 +781,46 @@ def create_whatsapp_link(row):
 def send_push_notification(title, message):
     app_id = ONESIGNAL_APP_ID
     api_key = os.environ.get('ONESIGNAL_API_KEY')
-    
+
     if not api_key:
-        print("⚠️ ONESIGNAL_API_KEY non impostata, notifica push saltata.")
+        logging.warning("⚠️ ONESIGNAL_API_KEY non impostata, notifica push saltata.")
         return
-        
+
     payload = {
         "app_id": app_id,
         "included_segments": ["Subscribed Users"],
         "headings": {"en": title, "it": title},
         "contents": {"en": message, "it": message}
     }
-    
-    req = urllib.request.Request('https://onesignal.com/api/v1/notifications')
+
+    req = urllib.request.Request('https://onesignal.com/api/v1/notifications', method='POST')
     req.add_header('Content-Type', 'application/json; charset=utf-8')
     req.add_header('Authorization', f'Basic {api_key}')
-    
+
     try:
         jsondata = json.dumps(payload).encode('utf-8')
-        response = urllib.request.urlopen(req, jsondata)
-        print(f"✅ Notifica Push Inviata: {title}")
+        with urllib.request.urlopen(req, jsondata, timeout=15) as resp:
+            body = json.loads(resp.read().decode('utf-8'))
+        recipients = body.get('recipients', 0)
+        notif_id = body.get('id', 'n/d')
+        if recipients == 0:
+            logging.warning("Push inviata ma 0 destinatari (nessun browser iscritto). ID=%s", notif_id)
+        else:
+            logging.info("✅ Push inviata a %d dispositivo/i. ID=%s | Titolo: %s", recipients, notif_id, title)
+    except urllib.error.HTTPError as e:
+        body_err = e.read().decode('utf-8', errors='replace')
+        try:
+            err_detail = json.loads(body_err).get('errors', body_err)
+        except Exception:
+            err_detail = body_err[:300]
+        logging.error("⚠️ Errore HTTP %d OneSignal: %s", e.code, err_detail)
     except Exception as e:
-        print("⚠️ Errore nell'invio della notifica push:", e)
+        logging.error("⚠️ Errore nell'invio della notifica push: %s", e)
 
 # ================= GENERATORE HTML CARD =================
 def crea_card_html(r, camp, is_focus_mode=False):
-    is_home = is_target_team(r['Squadra Casa'])
-    is_away = is_target_team(r['Squadra Ospite'])
+    is_home = is_target_team(r['Squadra Casa'], camp)
+    is_away = is_target_team(r['Squadra Ospite'], camp)
     is_my_match = is_home or is_away
     
     cs = 'class="team-info my-team-text"' if is_home else 'class="team-info"'
@@ -1174,6 +1264,10 @@ def genera_pagina_media():
             if camp in CAMPIONATI_FINITI:
                 icon = "🏁"
                 bg_color = "linear-gradient(135deg, #607d8b 0%, #37474f 100%)"
+            elif camp in CAMPIONATI_SPECIALI:
+                spec = CAMPIONATI_SPECIALI[camp]
+                icon = spec.get("badge", "🌟")
+                bg_color = spec.get("banner_style", "background: linear-gradient(135deg, #0277bd 0%, #00acc1 100%);").replace("background:", "").rstrip(";").strip()
             elif camp in FINALI_REGIONALI:
                 icon = "🌟"
                 bg_color = "linear-gradient(135deg, #4a148c 0%, #7b1fa2 100%)"
@@ -1272,29 +1366,19 @@ def genera_pagina_app(df_ris, df_class, df_avulse, filename, campionati_target, 
     if campionati_disp:
         html += '<div class="tab-bar">'
         for i, camp in enumerate(campionati_disp): 
-            tab_label = camp.split(" S.")[0]
-            if camp in CAMPIONATI_FINITI: tab_label += " 🏁"
-            elif camp in FINALI_REGIONALI: tab_label += " 🌟"
-            elif camp in FASI_FINALI: tab_label += " 🏆"
-            elif camp in PLAY_OUT: tab_label += " 🛡️"
-            html += f'<button id="btn-{i}" class="tab-btn {"active" if i==0 else ""}" onclick="openTab({i})">{tab_label}</button>'
+            tab_label, is_special = _get_camp_tab_label(camp)
+            special_cls = " tab-special" if is_special else ""
+            html += f'<button id="btn-{i}" class="tab-btn{special_cls} {"active" if i==0 else ""}" onclick="openTab({i})">{tab_label}</button>'
         html += '</div>'
 
     for i, camp in enumerate(campionati_disp):
         html += f'<div id="content-{i}" class="tab-content {"active" if i==0 else ""}">'
-        
-        if camp in CAMPIONATI_FINITI:
-            html += f'<div class="season-ended-container"><img src="{URL_SUNDAY_FEMALE}" class="season-ended-img" alt="Stagione Conclusa"></div>'
-            html += f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #607d8b 0%, #37474f 100%);">🏁 STAGIONE CONCLUSA 🏁</div>'
-        elif camp in FINALI_REGIONALI:
-            html += f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #4a148c 0%, #7b1fa2 100%);">🌟 Fasi Finali Regionali 🌟</div>'
-        elif camp in FASI_FINALI:
-            html += f'<div class="fasi-finali-banner">🏆 Fasi Finali Provinciali 🏆</div>'
-        elif camp in PLAY_OUT:
-            html += f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #e65100 0%, #ff9800 100%);">🛡️ PLAY OUT 🛡️</div>'
+        html += _render_camp_banner(camp, origin=origin)
 
         if camp not in FASI_FINALI and camp not in FINALI_REGIONALI and not df_class.empty and 'Campionato' in df_class.columns:
-            df_c = df_class[df_class['Campionato'] == camp].sort_values(by='P.')
+            df_c = df_class[df_class['Campionato'] == camp]
+            if 'P.' in df_c.columns:
+                df_c = df_c.sort_values(by='P.')
             if not df_c.empty:
                 if camp in CAMPIONATI_FINITI: html += f"<h2>🏆 Classifica Definitiva</h2>"
                 elif camp in PLAY_OUT: html += f"<h2>🛡️ Classifica Play Out</h2>"
@@ -1302,7 +1386,7 @@ def genera_pagina_app(df_ris, df_class, df_avulse, filename, campionati_target, 
                 
                 html += '<div class="table-card"><div class="table-scroll"><table><thead><tr><th>Pos</th><th>Squadra</th><th>Pt</th><th>G</th><th>V</th><th>P</th><th>SF</th><th>SS</th></tr></thead><tbody>'
                 for _, r in df_c.iterrows():
-                    cls = 'class="my-team-row"' if is_target_team(r['Squadra']) else ''
+                    cls = 'class="my-team-row"' if is_target_team(r.get('Squadra'), camp) else ''
                     html += f"<tr {cls}><td>{r.get('P.','-')}</td><td>{r.get('Squadra','?')}</td><td><b>{r.get('Pu.',0)}</b></td><td>{r.get('G.G.',0)}</td><td>{r.get('G.V.',0)}</td><td>{r.get('G.P.',0)}</td><td>{r.get('S.F.',0)}</td><td>{r.get('S.S.',0)}</td></tr>"
                 html += '</tbody></table></div></div>'
 
@@ -1312,7 +1396,7 @@ def genera_pagina_app(df_ris, df_class, df_avulse, filename, campionati_target, 
             html += '<div class="table-card" style="border: 1px solid #bbdefb;"><div class="table-scroll"><table><thead><tr style="background-color: #e3f2fd; color: #1565c0;"><th>Pos</th><th>Squadra</th><th>Pz.</th><th>P/G</th><th>Pt</th><th>G</th><th>V</th><th>P</th><th>SF</th><th>SS</th></tr></thead><tbody>'
             for _, r in df_a.iterrows():
                 squadra_nome = str(r['col_1'])
-                cls = 'class="my-team-row"' if is_target_team(squadra_nome) else ''
+                cls = 'class="my-team-row"' if is_target_team(squadra_nome, camp) else ''
                 def format_dec(val):
                     val = str(val).replace('nan', '-').strip()
                     if val.endswith('.0'): val = val[:-2]
@@ -1329,7 +1413,7 @@ def genera_pagina_app(df_ris, df_class, df_avulse, filename, campionati_target, 
         html += f'<div class="calendar-controls"><button class="btn-tool" id="btn-sort-{i}" data-sorted="false" onclick="toggleSort({i})">📅 Ordina per Data</button><button class="btn-tool" onclick="printCalendar()">🖨️ Stampa</button></div>'
         html += f'<div id="calendar-container-{i}">'
         if not df_ris.empty and 'Campionato' in df_ris.columns:
-            df_todis = df_ris[(df_ris['Campionato'] == camp) & (df_ris['Squadra Casa'].apply(is_target_team) | df_ris['Squadra Ospite'].apply(is_target_team))]
+            df_todis = df_ris[(df_ris['Campionato'] == camp) & (df_ris['Squadra Casa'].apply(lambda x: is_target_team(x, camp)) | df_ris['Squadra Ospite'].apply(lambda x: is_target_team(x, camp)))]
             for _, r in df_todis.iterrows(): html += crea_card_html(r, camp, is_focus_mode=True)
         html += '</div></div>'
 
@@ -1351,31 +1435,21 @@ def genera_pagina_generale(df_ris, df_class, filename, campionati_target, back_l
 
     html += '<div class="tab-bar">'
     for i, camp in enumerate(campionati_disp): 
-        tab_label = camp.split(" S.")[0]
-        if camp in CAMPIONATI_FINITI: tab_label += " 🏁"
-        elif camp in FINALI_REGIONALI: tab_label += " 🌟"
-        elif camp in FASI_FINALI: tab_label += " 🏆"
-        elif camp in PLAY_OUT: tab_label += " 🛡️"
-        html += f'<button id="btn-{i}" class="tab-btn {"active" if i==0 else ""}" onclick="openTab({i})">{tab_label}</button>'
+        tab_label, is_special = _get_camp_tab_label(camp)
+        special_cls = " tab-special" if is_special else ""
+        html += f'<button id="btn-{i}" class="tab-btn{special_cls} {"active" if i==0 else ""}" onclick="openTab({i})">{tab_label}</button>'
     html += '</div>'
 
+    origin_gen = "maschile" if "generale_m" in filename else "femminile"
     for i, camp in enumerate(campionati_disp):
         html += f'<div id="content-{i}" class="tab-content {"active" if i==0 else ""}">'
-        
-        if camp in CAMPIONATI_FINITI:
-            img_url = URL_SUNDAY_MALE if "Maschile" in camp else URL_SUNDAY_FEMALE
-            html += f'<div class="season-ended-container"><img src="{img_url}" class="season-ended-img" alt="Stagione Conclusa"></div>'
-            html += f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #607d8b 0%, #37474f 100%);">🏁 STAGIONE CONCLUSA 🏁</div>'
-        elif camp in FINALI_REGIONALI:
-            html += f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #4a148c 0%, #7b1fa2 100%);">🌟 Fasi Finali Regionali 🌟</div>'
-        elif camp in FASI_FINALI:
-            html += f'<div class="fasi-finali-banner">🏆 Fasi Finali Provinciali 🏆</div>'
-        elif camp in PLAY_OUT:
-            html += f'<div class="fasi-finali-banner" style="background: linear-gradient(135deg, #e65100 0%, #ff9800 100%);">🛡️ PLAY OUT 🛡️</div>'
+        html += _render_camp_banner(camp, origin=origin_gen)
 
         # Classifica non inserita se Fasi Finali
         if camp not in FASI_FINALI and camp not in FINALI_REGIONALI and not df_class.empty and 'Campionato' in df_class.columns:
-            df_c = df_class[df_class['Campionato'] == camp].sort_values(by='P.')
+            df_c = df_class[df_class['Campionato'] == camp]
+            if 'P.' in df_c.columns:
+                df_c = df_c.sort_values(by='P.')
             if not df_c.empty:
                 if camp in CAMPIONATI_FINITI: html += f'<h2>🏆 Classifica Definitiva</h2>'
                 elif camp in PLAY_OUT: html += f'<h2>🛡️ Classifica Play Out</h2>'
@@ -1383,7 +1457,7 @@ def genera_pagina_generale(df_ris, df_class, filename, campionati_target, back_l
                 
                 html += '<div class="table-card"><div class="table-scroll"><table><thead><tr><th>Pos</th><th>Squadra</th><th>Pt</th><th>G</th><th>V</th><th>P</th><th>SF</th><th>SS</th></tr></thead><tbody>'
                 for _, r in df_c.iterrows():
-                    cls = 'class="my-team-row"' if is_target_team(r['Squadra']) else ''
+                    cls = 'class="my-team-row"' if is_target_team(r.get('Squadra'), camp) else ''
                     html += f"<tr {cls}><td>{r.get('P.','-')}</td><td>{r.get('Squadra','?')}</td><td><b>{r.get('Pu.',0)}</b></td><td>{r.get('G.G.',0)}</td><td>{r.get('G.V.',0)}</td><td>{r.get('G.P.',0)}</td><td>{r.get('S.F.',0)}</td><td>{r.get('S.S.',0)}</td></tr>"
                 html += '</tbody></table></div></div>'
         
@@ -1435,24 +1509,39 @@ if __name__ == "__main__":
         genera_landing_page(is_frozen=False)
         genera_pagina_media()
 
-        if CAMPIONATI_MASCHILI:
-            genera_pagina_app(df_ris, df_class, df_avulse, FILE_MALE, CAMPIONATI_MASCHILI)
-            genera_pagina_generale(df_ris, df_class, FILE_GEN_MALE, CAMPIONATI_MASCHILI, FILE_MALE)
+        camp_maschili = {
+            **CAMPIONATI_MASCHILI,
+            **{k: v["id"] for k, v in CAMPIONATI_SPECIALI.items() if v.get("settore") == "maschile"},
+        }
+        camp_femminili = {
+            **CAMPIONATI_FEMMINILI,
+            **{k: v["id"] for k, v in CAMPIONATI_SPECIALI.items() if v.get("settore", "femminile") == "femminile"},
+        }
 
-        if CAMPIONATI_FEMMINILI:
-            genera_pagina_app(df_ris, df_class, df_avulse, FILE_FEMALE, CAMPIONATI_FEMMINILI)
-            genera_pagina_generale(df_ris, df_class, FILE_GEN_FEMALE, CAMPIONATI_FEMMINILI, FILE_FEMALE)
+        if camp_maschili:
+            genera_pagina_app(df_ris, df_class, df_avulse, FILE_MALE, camp_maschili)
+            genera_pagina_generale(df_ris, df_class, FILE_GEN_MALE, camp_maschili, FILE_MALE)
+
+        if camp_femminili:
+            genera_pagina_app(df_ris, df_class, df_avulse, FILE_FEMALE, camp_femminili)
+            genera_pagina_generale(df_ris, df_class, FILE_GEN_FEMALE, camp_femminili, FILE_FEMALE)
 
         genera_segnapunti()
 
         # ---- NOTIFICA 1: Nuovi risultati appena pubblicati ----
         nuovi_risultati = find_new_results(df_ris, cache_precedente)
         for row in nuovi_risultati:
-            camp_corto = row['Campionato'].split(" S.")[0]
+            camp = row['Campionato']
             sc, so = row.get('Set Casa', '?'), row.get('Set Ospite', '?')
             casa, ospite = row['Squadra Casa'], row['Squadra Ospite']
-            push_title = "\U0001f3d0 Risultato Disponibile!"
-            push_msg = f"{camp_corto}: {casa} {sc} - {so} {ospite}"
+            if camp in CAMPIONATI_SPECIALI:
+                label = CAMPIONATI_SPECIALI[camp].get("push_label", camp)
+                push_title = f"{label} — Risultato Disponibile!"
+                push_msg = f"{camp}: {casa} {sc} - {so} {ospite}"
+            else:
+                camp_corto = camp.split(" S.")[0]
+                push_title = "\U0001f3d0 Risultato Disponibile!"
+                push_msg = f"{camp_corto}: {casa} {sc} - {so} {ospite}"
             send_push_notification(push_title, push_msg)
             logging.info("Push 'nuovo risultato' inviata: %s", push_msg)
 
@@ -1467,17 +1556,21 @@ if __name__ == "__main__":
                 notified_dates = f.read().splitlines()
 
         if today_iso not in notified_dates:
-            mask_casa   = df_ris['Squadra Casa'].apply(is_target_team)
-            mask_ospite = df_ris['Squadra Ospite'].apply(is_target_team)
-            my_match_oggi = df_ris[(df_ris['DataISO'] == today_iso) & (mask_casa | mask_ospite)]
+            match_oggi = df_ris[df_ris['DataISO'] == today_iso]
+            my_match_oggi = match_oggi[match_oggi.apply(_is_notifiable_match, axis=1)] if not match_oggi.empty else match_oggi
 
             if not my_match_oggi.empty:
                 message_lines = []
+                only_special = all(m['Campionato'] in CAMPIONATI_SPECIALI for _, m in my_match_oggi.iterrows())
                 for _, m in my_match_oggi.iterrows():
-                    camp_corto = m['Campionato'].split(" S.")[0]
+                    camp = m['Campionato']
+                    if camp in CAMPIONATI_SPECIALI:
+                        camp_corto = CAMPIONATI_SPECIALI[camp].get("push_label", camp)
+                    else:
+                        camp_corto = camp.split(" S.")[0]
                     message_lines.append(f"{camp_corto}: {m['Squadra Casa']} vs {m['Squadra Ospite']}")
 
-                push_title = "\U0001f3d0 E' il giorno della partita!"
+                push_title = "\U0001f31f CT Salerno in campo oggi!" if only_special else "\U0001f3d0 E' il giorno della partita!"
                 push_msg   = " | ".join(message_lines)
                 send_push_notification(push_title, push_msg)
 
